@@ -13,7 +13,7 @@ jxl-oxide = { version = "0.12.6", features = ["image"] }
 kamadak-exif = "0.6"
 parking_lot = "0.12"
 rayon = "1"
-rusqlite = { version = "0.40", features = ["bundled", "time"] }
+rusqlite = { version = "0.43.0", features = ["bundled", "time"] }
 thiserror = "2"
 time = "0.3"
 # SIMD wherever an assembler exists; hosted runners build the portable path.
