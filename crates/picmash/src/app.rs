@@ -32,7 +32,7 @@ use crate::{
     remote::Summary as RemoteSummary,
     viewer::{Action as ViewerAction, Viewer},
     witness,
-    worker::{Blade, Card, Command, Event, Pair, PairCard, Summary, Worker},
+    worker::{Blade, Card, Command, Event, PairCard, Summary, Worker},
 };
 
 const EVENT_DRAIN: usize = 24;
@@ -94,8 +94,15 @@ impl Mode {
     }
 }
 
+#[derive(Default)]
+struct Evidence {
+    favorites: usize,
+    duels: u64,
+}
+
 struct PairView {
-    pair: Pair,
+    left: PairCard,
+    right: PairCard,
     left_texture: TextureHandle,
     right_texture: TextureHandle,
 }
@@ -133,6 +140,7 @@ pub struct Picmash {
     remote_summary: RemoteSummary,
     pending_collection: Option<PathBuf>,
     cards: Vec<Card>,
+    evidence: Evidence,
     browse_indices: Vec<usize>,
     images_per_row: u16,
     browse_scroll_offset: f32,
@@ -208,6 +216,7 @@ impl Picmash {
             lock_pending: None,
             pending_collection: None,
             cards: Vec::new(),
+            evidence: Evidence::default(),
             browse_indices: Vec::new(),
             images_per_row,
             browse_scroll_offset: 0.0,
@@ -448,8 +457,8 @@ impl Picmash {
         let status = panels.panel(ui, "status", "STATUS", true, |ui| {
             if let Some(summary) = &self.summary {
                 datum(ui, "VISIBLE", summary.visible_assets.to_string());
-                datum(ui, "DUELS", duel_total(&self.cards).to_string());
-                datum(ui, "FAVORITES", favorite_total(&self.cards).to_string());
+                datum(ui, "DUELS", self.evidence.duels.to_string());
+                datum(ui, "FAVORITES", self.evidence.favorites.to_string());
                 if summary.scan_failures > 0 {
                     datum(ui, "UNREADABLE", summary.scan_failures.to_string());
                 }
@@ -555,61 +564,54 @@ impl Picmash {
             });
             return;
         };
-        let left = (pair.pair.left.clone(), pair.left_texture.clone());
-        let right = (pair.pair.right.clone(), pair.right_texture.clone());
-        let arena = ui.available_rect_before_wrap();
-        let image_arena = egui::Rect::from_min_max(
-            arena.min,
-            egui::pos2(
-                arena.right(),
-                (arena.bottom() - DUEL_PANEL_HEIGHT - DUEL_PANEL_BLEED).max(arena.top()),
-            ),
-        );
-        let [left_layout, right_layout] = comparison_layouts(
-            image_arena,
-            left.1.size_vec2(),
-            right.1.size_vec2(),
-            ui.spacing().item_spacing.x,
-        );
-        let _advanced = ui.advance_cursor_after_rect(arena);
-        let mut actions = Vec::new();
-        if let Some(action) = comparison_image(
-            ui,
-            &mut self.water,
-            Side::Left,
-            &left.0,
-            &left.1,
-            left_layout,
-        ) {
-            actions.push(action);
-        }
-        if let Some(action) = comparison_image(
-            ui,
-            &mut self.water,
-            Side::Right,
-            &right.0,
-            &right.1,
-            right_layout,
-        ) {
-            actions.push(action);
-        }
+        let cards = [
+            (Side::Left, &pair.left, &pair.left_texture),
+            (Side::Right, &pair.right, &pair.right_texture),
+        ];
+        let rails = cards.map(|(side, card, _)| {
+            ui.make_persistent_id(("rail-width", side, card.remote().is_some()))
+        });
+        let widths = ui.data(|data| rails.map(|id| data.get_temp::<f32>(id).unwrap_or_default()));
+        let gap = ui.spacing().item_spacing.x;
+        let minimum = widths[0] + widths[1] + gap;
         let locked = self.stream_locked();
-        actions.extend(comparison_panel(
-            ui,
-            &mut self.water,
-            Side::Left,
-            &left.0,
-            locked,
-            left_layout.panel,
-        ));
-        actions.extend(comparison_panel(
-            ui,
-            &mut self.water,
-            Side::Right,
-            &right.0,
-            locked,
-            right_layout.panel,
-        ));
+        let mut actions = Vec::new();
+        let mut draw = |ui: &mut egui::Ui| {
+            let mut arena = ui.available_rect_before_wrap();
+            arena.set_width(arena.width().max(minimum));
+            let layouts = comparison_layouts(
+                arena,
+                cards.map(|(_, _, texture)| positive_aspect(texture.size_vec2())),
+                widths,
+                gap,
+            );
+            let _advanced = ui.advance_cursor_after_rect(arena);
+            for (index, (side, card, texture)) in cards.into_iter().enumerate() {
+                let layout = layouts[index];
+                actions.extend(comparison_image(
+                    ui,
+                    &mut self.water,
+                    side,
+                    card,
+                    texture,
+                    layout,
+                ));
+                let (controls, width) =
+                    comparison_panel(ui, &mut self.water, side, card, locked, layout.panel);
+                actions.extend(controls);
+                if width != widths[index] {
+                    ui.data_mut(|data| data.insert_temp(rails[index], width));
+                    ui.ctx().request_discard("duel controls changed width");
+                }
+            }
+        };
+        if minimum > ui.available_width() {
+            egui::ScrollArea::horizontal()
+                .auto_shrink([false; 2])
+                .show(ui, draw);
+        } else {
+            draw(ui);
+        }
         // A judged pair holding the chamber through its grace is inert.
         if !self.busy {
             for action in actions {
@@ -792,8 +794,8 @@ impl Picmash {
             }
             Action::Favorite(side) => {
                 let remote = self.pair.as_ref().is_some_and(|pair| match side {
-                    Side::Left => pair.pair.left.remote().is_some(),
-                    Side::Right => pair.pair.right.remote().is_some(),
+                    Side::Left => pair.left.remote().is_some(),
+                    Side::Right => pair.right.remote().is_some(),
                 });
                 self.send(
                     Command::Favorite(side),
@@ -891,7 +893,7 @@ impl Picmash {
     fn remote_shown(&self) -> bool {
         self.pair
             .as_ref()
-            .is_some_and(|pair| pair.pair.right.remote().is_some())
+            .is_some_and(|pair| pair.right.remote().is_some())
     }
 
     /// The source label and title of the stream the chamber is held to, else
@@ -902,7 +904,7 @@ impl Picmash {
         }
         self.pair
             .as_ref()
-            .and_then(|pair| pair.pair.right.remote())
+            .and_then(|pair| pair.right.remote())
             .map(|remote| (remote.source.clone(), remote.stream.clone()))
     }
 
@@ -1009,7 +1011,7 @@ impl Picmash {
             Event::CatalogRefreshed { summary, cards } => {
                 self.summary = Some(summary);
                 if let Some(view) = self.pair.as_mut() {
-                    for card in [&mut view.pair.left, &mut view.pair.right] {
+                    for card in [&mut view.left, &mut view.right] {
                         refresh_card(card, &cards);
                     }
                 }
@@ -1022,7 +1024,8 @@ impl Picmash {
                 let left_texture = upload(ctx, "picmash-left", &pair.left_blade);
                 let right_texture = upload(ctx, "picmash-right", &pair.right_blade);
                 self.pair = Some(PairView {
-                    pair: *pair,
+                    left: pair.left,
+                    right: pair.right,
                     left_texture,
                     right_texture,
                 });
@@ -1071,13 +1074,15 @@ impl Picmash {
                 "TWO VISIBLE IMAGES ARE REQUIRED".clone_into(&mut self.status);
             }
             Event::Favorite { asset_id, active } => {
-                for card in &mut self.cards {
-                    if card.presentation.asset_id == asset_id {
-                        card.favorite = active;
-                    }
+                if let Some(card) = self
+                    .cards
+                    .iter_mut()
+                    .find(|card| card.presentation.asset_id == asset_id)
+                {
+                    card.favorite = active;
                 }
                 if let Some(pair) = &mut self.pair {
-                    for card in [&mut pair.pair.left, &mut pair.pair.right] {
+                    for card in [&mut pair.left, &mut pair.right] {
                         if let Some(card) = card.local_mut()
                             && card.presentation.asset_id == asset_id
                         {
@@ -1163,15 +1168,18 @@ impl Picmash {
             self.scope = Scope::All;
         }
         self.pending_facets = Some(facets);
-        self.browse_indices = self
-            .cards
-            .iter()
-            .enumerate()
-            .filter_map(|(index, card)| {
-                ((!self.favorites_only || card.favorite) && self.scope.admits(card))
-                    .then_some(index)
-            })
-            .collect();
+        self.browse_indices.clear();
+        let mut evidence = Evidence::default();
+        for (index, card) in self.cards.iter().enumerate() {
+            evidence.favorites += usize::from(card.favorite);
+            evidence.duels += u64::from(card.duel_count);
+            if (!self.favorites_only || card.favorite) && self.scope.admits(card) {
+                self.browse_indices.push(index);
+            }
+        }
+        // Each visible duel contributes one count to both of its cards.
+        evidence.duels /= 2;
+        self.evidence = evidence;
     }
 
     /// Narrows the browser to `scope`, from its first row.
@@ -1468,29 +1476,27 @@ impl Picmash {
                 .map(|summary| summary.root.display().to_string()),
             visible_assets: self.cards.len(),
             browse_visible: self.browse_indices.len(),
-            favorites: favorite_total(&self.cards),
-            duels: duel_total(&self.cards),
+            favorites: self.evidence.favorites,
+            duels: self.evidence.duels,
             pair_ready: self.pair.is_some(),
             remote_pair: self
                 .pair
                 .as_ref()
-                .is_some_and(|pair| pair.pair.right.remote().is_some()),
+                .is_some_and(|pair| pair.right.remote().is_some()),
             remote_ready: self.remote_summary.prepared + usize::from(self.remote_summary.offered),
             remote_promoting: self.remote_summary.promoting,
             stream_locked: self.remote_summary.lock.is_some(),
             awaiting: self.awaiting,
             pair_rotations: self.pair.as_ref().map(|pair| {
                 [
-                    pair.pair.left.rotation_quarters(),
-                    pair.pair.right.rotation_quarters(),
+                    pair.left.rotation_quarters(),
+                    pair.right.rotation_quarters(),
                 ]
             }),
-            pair_files: self.pair.as_ref().map(|pair| {
-                [
-                    file_name(pair.pair.left.path()),
-                    file_name(pair.pair.right.path()),
-                ]
-            }),
+            pair_files: self
+                .pair
+                .as_ref()
+                .map(|pair| [file_name(pair.left.path()), file_name(pair.right.path())]),
             images_per_row: self.images_per_row,
             tiles_wanting: self.tiles_wanting,
             thumbnails_faulted: !self.thumbnails_faulted.is_empty(),
@@ -1510,37 +1516,36 @@ struct ComparisonLayout {
     panel: egui::Rect,
 }
 
-/// Lays the duel out on one baseline: both images take one height, the
-/// largest at which both fit within their bronze rims, so their frames and
-/// the rails beneath them align. Width left over is split between the slots,
-/// each image centered in its own.
+/// Keep both images on one baseline. The two frames must fit together,
+/// and each image must fit beside the other card's full control rail.
+/// Matte a narrow image rather than shrinking the shared height further.
 fn comparison_layouts(
     arena: egui::Rect,
-    left: egui::Vec2,
-    right: egui::Vec2,
+    aspects: [f32; 2],
+    rails: [f32; 2],
     gap: f32,
 ) -> [ComparisonLayout; 2] {
-    let gap = gap.clamp(0.0, arena.width());
-    let width = (arena.width() - gap - 4.0 * BRONZE_RIM).max(2.0);
-    let aspects = [positive_aspect(left), positive_aspect(right)];
-    let height = (arena.height() - 2.0 * BRONZE_RIM)
-        .max(1.0)
-        .min(width / (aspects[0] + aspects[1]));
-    let slack = (width - (aspects[0] + aspects[1]) * height) * 0.5;
-    let mut left_edge = arena.left();
-    aspects.map(|aspect| {
-        let slot = aspect * height + 2.0 * BRONZE_RIM + slack;
-        let image = egui::Rect::from_min_size(
-            egui::pos2(
-                left_edge + BRONZE_RIM + slack * 0.5,
-                arena.top() + BRONZE_RIM,
-            ),
-            egui::vec2(aspect * height, height),
+    let rim = 2.0 * BRONZE_RIM;
+    let width = arena.width() - gap;
+    let height = (arena.height() - DUEL_PANEL_HEIGHT - DUEL_PANEL_BLEED - rim)
+        .min((width - 2.0 * rim) / (aspects[0] + aspects[1]))
+        .min((width - rails[1] - rim) / aspects[0])
+        .min((width - rails[0] - rim) / aspects[1])
+        .max(0.0);
+    let widths = [0, 1].map(|i| rails[i].max(aspects[i] * height + rim));
+    let slack = (width - widths[0] - widths[1]).max(0.0) * 0.5;
+    let mut x = arena.left() + slack * 0.5;
+    [0, 1].map(|i| {
+        let frame = egui::Rect::from_min_size(
+            egui::pos2(x, arena.top()),
+            egui::vec2(widths[i], height + rim),
         );
-        left_edge += slot + gap;
-        let frame = image.expand(BRONZE_RIM);
+        x += widths[i] + gap + slack;
         ComparisonLayout {
-            image,
+            image: egui::Rect::from_center_size(
+                frame.center(),
+                egui::vec2(aspects[i] * height, height),
+            ),
             frame,
             panel: egui::Rect::from_min_size(
                 frame.left_bottom(),
@@ -1590,35 +1595,42 @@ fn comparison_panel(
     card: &PairCard,
     locked: bool,
     rect: egui::Rect,
-) -> Vec<Action> {
+) -> (Vec<Action>, f32) {
     let mut panel = ui.new_child(
         egui::UiBuilder::new()
             .id_salt(("comparison-panel", side.wire()))
             .max_rect(rect),
     );
-    egui::Frame::new()
+    let frame = egui::Frame::new()
         .fill(chrome::RAISED)
         .stroke(egui::Stroke::new(1.0, chrome::EDGE))
-        .inner_margin(egui::Margin::symmetric(8, 4))
+        .inner_margin(egui::Margin::symmetric(8, 4));
+    frame
         .show(&mut panel, |ui| {
             ui.set_min_width(ui.available_width());
-            let (key, mut actions) = egui::containers::Sides::new()
+            let gap = ui.spacing().item_spacing.x;
+            let (key, (mut actions, controls)) = egui::containers::Sides::new()
                 .height(DUEL_CONTROL_HEIGHT)
-                .spacing(6.0)
+                .spacing(gap)
                 .shrink_left()
                 .truncate()
                 .show(
                     ui,
                     |ui| comparison_identity(ui, side, card),
-                    |ui| comparison_actions(ui, water, side, card, locked),
+                    |ui| {
+                        let actions = comparison_actions(ui, water, side, card, locked);
+                        (actions, ui.min_rect().width())
+                    },
                 );
+            let mut minimum = controls + frame.total_margin().sum().x;
             if let Some(key) = key {
+                minimum += key.rect.width() + gap;
                 water.monoglyph(&key);
                 if key.clicked() {
                     actions.push(Action::Choose(side));
                 }
             }
-            actions
+            (actions, minimum.ceil())
         })
         .inner
 }
@@ -1640,6 +1652,9 @@ fn comparison_identity(
         witness::response(ui, Target::ChoiceKey(side), &key);
         key
     });
+    if ui.available_width() < DUEL_CONTROL_HEIGHT {
+        return key;
+    }
     let _meta = ui.label(
         chrome::TypeRole::Label
             .text(comparison_metadata(card))
@@ -1686,7 +1701,7 @@ fn comparison_actions(
     let heart = Monoglyph::symbol(Symbol::Heart).finish(if favorite {
         MonoglyphFinish::Love
     } else {
-        MonoglyphFinish::BrightCut
+        MonoglyphFinish::default()
     });
     let hint = if remote {
         "Promote and mark favorite"
@@ -1819,7 +1834,9 @@ fn paint_bronze_frame(ui: &egui::Ui, rect: egui::Rect, fill: egui::Color32) -> e
 /// legend.
 fn command_plate(ui: &mut egui::Ui, edict: Edict) -> (egui::Response, bool) {
     let command = commands::canon().button_with(edict, ui, |button| {
-        button.min_size(egui::vec2(24.0, DUEL_CONTROL_HEIGHT))
+        button
+            .wrap_mode(egui::TextWrapMode::Extend)
+            .min_size(egui::vec2(24.0, DUEL_CONTROL_HEIGHT))
     });
     let activated = command.clicked();
     let response = command.into_response();
@@ -2049,18 +2066,6 @@ fn datum(ui: &mut egui::Ui, label: &str, value: String) {
             ui.label(chrome::section_title(value))
         });
     });
-}
-
-fn duel_total(cards: &[Card]) -> u64 {
-    cards
-        .iter()
-        .map(|card| u64::from(card.duel_count))
-        .sum::<u64>()
-        / 2
-}
-
-fn favorite_total(cards: &[Card]) -> usize {
-    cards.iter().filter(|card| card.favorite).count()
 }
 
 fn file_name(path: &Path) -> String {

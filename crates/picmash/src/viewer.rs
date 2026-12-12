@@ -334,7 +334,6 @@ fn viewer_bar(
                 let _controls =
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let close = Monoglyph::symbol(Symbol::Remove)
-                            .finish(MonoglyphFinish::BrightCut)
                             .size(MechanismSize::Medium)
                             .show(ui)
                             .on_hover_text("Close viewer");
@@ -347,7 +346,7 @@ fn viewer_bar(
                             .finish(if card.favorite {
                                 MonoglyphFinish::Love
                             } else {
-                                MonoglyphFinish::BrightCut
+                                MonoglyphFinish::default()
                             })
                             .size(MechanismSize::Medium)
                             .show(ui)

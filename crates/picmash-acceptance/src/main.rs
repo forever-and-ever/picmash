@@ -268,9 +268,11 @@ fn first_session(testbed: &Testbed, binary: &Path, artifacts: Option<&Path>) -> 
     })?;
 
     click(&session, &app, &mut probe, Target::Hide(Side::Right))?;
-    let _hidden = probe.wait(&app, STARTUP, "withdrawn image", |frame| {
+    let hidden = probe.wait(&app, STARTUP, "withdrawn image", |frame| {
         !frame.state.busy && frame.state.pair_ready && frame.state.visible_assets == 3
     })?;
+
+    check_evidence(&hidden.state, "after hiding")?;
 
     click(&session, &app, &mut probe, Target::BrowseMode)?;
     let browsed = probe.wait(&app, WAIT, "collection browser developed", |frame| {
@@ -323,6 +325,17 @@ fn first_session(testbed: &Testbed, binary: &Path, artifacts: Option<&Path>) -> 
     Ok(())
 }
 
+fn check_evidence(state: &Observation, phase: &str) -> Result<()> {
+    let counts = (state.visible_assets, state.favorites, state.duels);
+    demand(
+        state.pair_ready && counts == (3, 1, 1),
+        format!(
+            "{phase}: expected a pair, 3 visible assets, 1 favorite and 1 duel; got pair={}, counts={counts:?}, status={}",
+            state.pair_ready, state.status
+        ),
+    )
+}
+
 fn restored_session(testbed: &Testbed, binary: &Path, artifacts: Option<&Path>) -> Result<()> {
     let app = launch(testbed, binary, false)?;
     let session = testbed.x11_session(
@@ -333,13 +346,16 @@ fn restored_session(testbed: &Testbed, binary: &Path, artifacts: Option<&Path>) 
     session.focus()?;
     let mut probe: Probe<Observation> = app.witness()?.typed();
     let _presented = probe.wait_surface_presented(&app, STARTUP)?;
-    let restored = probe.wait(&app, STARTUP, "restored collection and evidence", |frame| {
-        !frame.state.busy
-            && frame.state.pair_ready
-            && frame.state.visible_assets == 3
-            && frame.state.favorites == 1
-            && frame.state.duels == 1
+    // The worker publishes the catalog before the pair. Once it is idle
+    // the counts are final; a mismatch cannot be cured by waiting.
+    let restored = probe.wait_checked(&app, STARTUP, "collection restore", |frame| {
+        if frame.state.busy {
+            Err(frame.state.status.clone())
+        } else {
+            Ok(())
+        }
     })?;
+    check_evidence(&restored.state, "after restart")?;
     demand(
         restored.state.contract == UI_FINGERPRINT,
         "restored UI contract mismatch",
@@ -371,6 +387,7 @@ type = "local_directory"
 [remote.sources.upstream.settings]
 root = "{}"
 recurse = true
+filters = {{ min_shortest_edge = 400 }}
 "#,
         Testbed::guest_path("remote").display()
     );
@@ -395,6 +412,13 @@ recurse = true
     let challenger = probe.wait(&app, STARTUP, "remote challenger", |frame| {
         !frame.state.busy && frame.state.remote_pair
     })?;
+    let key = challenger.anchor(&Target::ChoiceKey(Side::Right).to_string());
+    let reject = challenger.anchor(&Target::RejectStream(Side::Right).to_string());
+    demand(
+        key.zip(reject)
+            .is_some_and(|(key, reject)| key.rect[2] <= reject.rect[0]),
+        format!("challenger controls overlap or are missing: {key:?} {reject:?}"),
+    )?;
     demand(
         challenger.state.remote_ready == 1,
         "displayed challenger escaped the reservoir bound",
@@ -584,7 +608,8 @@ fn seed(testbed: &Testbed) -> Result<()> {
     for (thread, seed) in [("thread-a", 19), ("thread-b", 23), ("thread-c", 29)] {
         let _thread = testbed.create_private_dir(format!("remote/{thread}"))?;
         let path = format!("remote/{thread}/challenger.png");
-        let remote = fixture(&path, seed, (940, 1_180))?;
+        // A narrow portrait leaves less room than the full challenger rail.
+        let remote = fixture(&path, seed, (400, 2_000))?;
         let _written = testbed.write_private(&path, remote)?;
     }
     Ok(())
