@@ -50,23 +50,23 @@ pub struct Card {
     pub provenance: Vec<Provenance>,
 }
 
-impl From<&AssetView> for Card {
-    fn from(view: &AssetView) -> Self {
+impl From<AssetView> for Card {
+    fn from(view: AssetView) -> Self {
         Self {
             presentation: PresentedAsset {
-                asset_id: view.id.clone(),
+                asset_id: view.id,
                 occurrence_id: view.occurrence.id,
-                render: view.occurrence.render.clone(),
+                render: view.occurrence.render,
                 rotation_quarters: view.occurrence.rotation_quarters,
             },
-            path: view.occurrence.path.clone(),
+            path: view.occurrence.path,
             width: view.occurrence.width,
             height: view.occurrence.height,
             occurrence_count: view.occurrence_count,
             favorite: view.favorite,
             duel_count: view.duel_count,
             preference_score: view.preference_score,
-            provenance: view.provenance.clone(),
+            provenance: view.provenance,
         }
     }
 }
@@ -309,15 +309,54 @@ impl Drop for Worker {
     }
 }
 
+struct ActiveCollection {
+    engine: Engine,
+    id: CollectionId,
+    session: SessionId,
+    root: PathBuf,
+    scan_failures: usize,
+}
+
+impl ActiveCollection {
+    fn catalog(&self) -> Result<(Summary, Vec<Card>)> {
+        let snapshot = self.engine.rebuild_preferences(self.id)?;
+        let cards: Vec<_> = self
+            .engine
+            .assets(self.id)?
+            .into_iter()
+            .map(Card::from)
+            .collect();
+        let summary = Summary {
+            root: self.root.clone(),
+            visible_assets: cards.len(),
+            scan_failures: self.scan_failures,
+            evaluation: snapshot.evaluation,
+        };
+        Ok((summary, cards))
+    }
+}
+
+impl Drop for ActiveCollection {
+    fn drop(&mut self) {
+        if let Err(error) = self.engine.end_session(&self.session) {
+            eprintln!("could not retire Picmash judgment session: {error}");
+        }
+    }
+}
+
+impl EngineState {
+    fn active(&self) -> Result<&ActiveCollection> {
+        self.active.as_ref().context("no collection is active")
+    }
+}
+
 struct EngineState {
     engine: Engine,
     paths: ApplicationPaths,
     stop: Arc<AtomicBool>,
-    collection: Option<CollectionId>,
-    session: Option<SessionId>,
+    active: Option<ActiveCollection>,
     prompt: Option<LivePrompt>,
     cards: Vec<Card>,
-    scan_failures: usize,
     remote: Reactor,
     archive: ArchiveLane,
     armory: Armory,
@@ -403,11 +442,9 @@ fn run(
                 engine,
                 paths,
                 stop: Arc::clone(&stop),
-                collection: None,
-                session: None,
+                active: None,
                 prompt: None,
                 cards: Vec::new(),
-                scan_failures: 0,
                 remote,
                 archive,
                 armory: Armory::raise()?,
@@ -423,10 +460,14 @@ fn run(
             return;
         }
     };
-    let restored = initial.or_else(|| restore_collection(&state.paths.active_collection_path()));
+    let restored = match initial {
+        Some(root) => Ok(Some(root)),
+        None => restore_collection(&state.paths.active_collection_path()),
+    };
     match restored {
-        Some(root) => conduct(&mut state, &events, &wake, Command::Load(root)),
-        None => publish(&events, &wake, Event::NeedCollection),
+        Ok(Some(root)) => conduct(&mut state, &events, &wake, Command::Load(root)),
+        Ok(None) => publish(&events, &wake, Event::NeedCollection),
+        Err(error) => publish(&events, &wake, Event::Fault(format!("{error:#}"))),
     }
     let remote_completions = state.remote.completions().clone();
     let archive_completions = state.archive.completions().clone();
@@ -459,7 +500,6 @@ fn run(
             recv(deadline) -> _ => service_remote(&mut state, &events, &wake, None),
         }
     }
-    retire_session(&state);
 }
 
 fn conduct(state: &mut EngineState, events: &Sender<Event>, wake: &NativeWake, command: Command) {
@@ -528,26 +568,30 @@ fn load_collection(
     else {
         return Ok(());
     };
-    if let Some(session) = &state.session {
-        state.engine.end_session(session)?;
-    }
-    let session = state
-        .engine
-        .start_session(scan.collection_id, CONTEXT_REVISION)?;
-    persist_collection(&state.paths.active_collection_path(), root)?;
-    state.collection = Some(scan.collection_id);
-    state.session = Some(session.id);
+    // Keep the displayed pair's session live until its successor has a
+    // catalog and a durable pointer to the exact root the engine scanned.
+    let next = ActiveCollection {
+        engine: state.engine.clone(),
+        id: scan.collection_id,
+        root: state.engine.collection(scan.collection_id)?.root,
+        scan_failures: scan.failures.len(),
+        session: state
+            .engine
+            .start_session(scan.collection_id, CONTEXT_REVISION)?
+            .id,
+    };
+    let (summary, cards) = next.catalog()?;
+    state.remote.activate()?;
+    persist_collection(&state.paths.active_collection_path(), &next.root)?;
+    state.active = Some(next);
     state.prompt = None;
     state.armory.order([]);
-    state.scan_failures = scan.failures.len();
-    state.remote.activate()?;
     publish(events, wake, Event::Remote(state.remote.summary()));
-    publish_collection(state, events, wake)
+    install_catalog(state, events, wake, summary, cards)
 }
 
 fn rescan(state: &mut EngineState, events: &Sender<Event>, wake: &NativeWake) -> Result<()> {
-    let collection = active_collection(state)?;
-    let root = state.engine.collection(collection)?.root;
+    let root = state.active()?.root.clone();
     load_collection(state, events, wake, &root)
 }
 
@@ -586,7 +630,7 @@ fn choose(
             )?;
             state.prompt = None;
             forge_pair(state, events, wake)?;
-            let collection = active_collection(state)?;
+            let collection = state.active()?.id;
             refresh_collection(state, events, wake, collection)
         }
         LivePrompt::Remote {
@@ -605,7 +649,7 @@ fn choose(
             let response_ms = duel_response_ms.unwrap_or_else(|| elapsed_ms(*born));
             let remote_won = side == Side::Right;
             if remote_won || candidate.discovery.import_policy == ImportPolicy::NotX {
-                let session_id = active_session(state)?.clone();
+                let session_id = state.active()?.session.clone();
                 queue_promotion(
                     state,
                     &candidate,
@@ -666,7 +710,7 @@ fn favorite(
                 let candidate = candidate.clone();
                 let rotation_quarters = *rotation_quarters;
                 let favorite_command = favorite_command.clone();
-                let session_id = active_session(state)?.clone();
+                let session_id = state.active()?.session.clone();
                 queue_promotion(
                     state,
                     &candidate,
@@ -690,25 +734,19 @@ fn favorite_asset(
     wake: &NativeWake,
     asset_id: &AssetId,
 ) -> Result<()> {
-    let active = !state
+    let slot = state
         .cards
         .iter()
-        .find(|card| &card.presentation.asset_id == asset_id)
-        .context("comparison asset left the active catalog")?
-        .favorite;
+        .position(|card| &card.presentation.asset_id == asset_id)
+        .context("comparison asset left the active catalog")?;
+    let active = !state.cards[slot].favorite;
     state.engine.set_favorite(
-        active_session(state)?,
+        &state.active()?.session,
         asset_id,
         active,
         &CommandId::fresh(),
     )?;
-    if let Some(card) = state
-        .cards
-        .iter_mut()
-        .find(|card| &card.presentation.asset_id == asset_id)
-    {
-        card.favorite = active;
-    }
+    state.cards[slot].favorite = active;
     publish(
         events,
         wake,
@@ -738,9 +776,7 @@ fn hide(
         Side::Right => prompt.right.asset_id.clone(),
     };
     publish(events, wake, Event::Busy("WITHDRAWING IMAGE"));
-    state
-        .engine
-        .set_hidden(active_collection(state)?, &asset, true)?;
+    state.engine.set_hidden(state.active()?.id, &asset, true)?;
     state.prompt = None;
     publish_collection(state, events, wake)
 }
@@ -857,8 +893,18 @@ fn publish_collection(
     events: &Sender<Event>,
     wake: &NativeWake,
 ) -> Result<()> {
-    let collection = active_collection(state)?;
-    let (summary, cards) = rebuild_collection(state, collection)?;
+    let (summary, cards) = state.active()?.catalog()?;
+    install_catalog(state, events, wake, summary, cards)
+}
+
+fn install_catalog(
+    state: &mut EngineState,
+    events: &Sender<Event>,
+    wake: &NativeWake,
+    summary: Summary,
+    cards: Vec<Card>,
+) -> Result<()> {
+    state.cards.clone_from(&cards);
     publish(events, wake, Event::Catalog { summary, cards });
     forge_pair(state, events, wake)
 }
@@ -869,34 +915,20 @@ fn refresh_collection(
     wake: &NativeWake,
     collection: CollectionId,
 ) -> Result<()> {
-    if state.collection != Some(collection) {
+    let Some(active) = state
+        .active
+        .as_ref()
+        .filter(|active| active.id == collection)
+    else {
         return Ok(());
-    }
-    let (summary, cards) = rebuild_collection(state, collection)?;
+    };
+    let (summary, cards) = active.catalog()?;
+    state.cards.clone_from(&cards);
     publish(events, wake, Event::CatalogRefreshed { summary, cards });
     if state.prompt.is_none() {
         forge_pair(state, events, wake)?;
     }
     Ok(())
-}
-
-fn rebuild_collection(
-    state: &mut EngineState,
-    collection: CollectionId,
-) -> Result<(Summary, Vec<Card>)> {
-    let snapshot = state.engine.rebuild_preferences(collection)?;
-    let assets = state.engine.assets(collection)?;
-    state.cards = assets.iter().map(Card::from).collect();
-    let root = state.engine.collection(collection)?.root;
-    Ok((
-        Summary {
-            root,
-            visible_assets: state.cards.len(),
-            scan_failures: state.scan_failures,
-            evaluation: snapshot.evaluation,
-        },
-        state.cards.clone(),
-    ))
 }
 
 fn forge_pair(state: &mut EngineState, events: &Sender<Event>, wake: &NativeWake) -> Result<()> {
@@ -931,7 +963,7 @@ fn forge_pair(state: &mut EngineState, events: &Sender<Event>, wake: &NativeWake
         publish(events, wake, Event::NoComparison);
         return Ok(());
     }
-    let prompt = state.engine.propose_comparison(active_session(state)?)?;
+    let prompt = state.engine.propose_comparison(&state.active()?.session)?;
     let left = card_for(state, &prompt.left.asset_id)?.clone();
     let right = card_for(state, &prompt.right.asset_id)?.clone();
     let left_blade = state.armory.draw(&billet(&left))?;
@@ -974,14 +1006,14 @@ fn provision(state: &mut EngineState) {
         });
     } else if !locked
         && state.cards.len() >= 2
-        && let Some(session) = &state.session
+        && let Some(active) = &state.active
     {
         let pending = if let Some(LivePrompt::Local { prompt, .. }) = &state.prompt {
             Some([&prompt.left.asset_id, &prompt.right.asset_id])
         } else {
             None
         };
-        if let Ok(Some(pair)) = state.engine.forecast_comparison(session, pending) {
+        if let Ok(Some(pair)) = state.engine.forecast_comparison(&active.session, pending) {
             billets.extend(
                 pair.iter()
                     .filter_map(|asset| card_for(state, asset).ok())
@@ -1056,8 +1088,7 @@ fn queue_promotion(
     rotation_quarters: u8,
     judgment: PromotionJudgment,
 ) -> Result<()> {
-    let collection = active_collection(state)?;
-    let root = state.engine.collection(collection)?.root;
+    let root = state.active()?.root.clone();
     let intent = state
         .remote
         .begin_promotion(candidate, root, rotation_quarters, judgment)?;
@@ -1172,7 +1203,7 @@ fn lock_stream(state: &mut EngineState, events: &Sender<Event>, wake: &NativeWak
 fn unlock_stream(state: &mut EngineState, events: &Sender<Event>, wake: &NativeWake) -> Result<()> {
     state.remote.unlock()?;
     publish(events, wake, Event::Remote(state.remote.summary()));
-    if state.prompt.is_none() && state.collection.is_some() {
+    if state.prompt.is_none() && state.active.is_some() {
         forge_pair(state, events, wake)?;
     }
     Ok(())
@@ -1189,7 +1220,7 @@ fn configure_remote(
     if matches!(state.prompt.as_ref(), Some(LivePrompt::Remote { .. })) {
         state.prompt = None;
     }
-    if state.prompt.is_none() && state.collection.is_some() {
+    if state.prompt.is_none() && state.active.is_some() {
         forge_pair(state, events, wake)?;
     }
     publish(events, wake, Event::Remote(state.remote.summary()));
@@ -1213,7 +1244,7 @@ fn service_remote(
             }
             publish_foreground(events, wake, Event::Remote(state.remote.summary()));
             if state.prompt.is_none()
-                && state.collection.is_some()
+                && state.active.is_some()
                 && let Err(error) = forge_pair(state, events, wake)
             {
                 publish(events, wake, Event::RemoteFault(format!("{error:#}")));
@@ -1286,7 +1317,11 @@ fn elapsed_ms(born: Instant) -> u32 {
 
 pub fn decode_thumbnail(path: &Path, rotation_quarters: u8, edge: u32) -> Result<Blade> {
     let image = decode_rgba(path, rotation_quarters)?;
-    Ok(blade(fitted_thumbnail(&image, edge, edge)))
+    Ok(blade(if image.width().max(image.height()) <= edge {
+        image
+    } else {
+        fitted_thumbnail(&image, edge, edge)
+    }))
 }
 
 fn fitted_thumbnail(image: &RgbaImage, bound_width: u32, bound_height: u32) -> RgbaImage {
@@ -1301,7 +1336,7 @@ fn fitted_thumbnail(image: &RgbaImage, bound_width: u32, bound_height: u32) -> R
 fn decode_rgba(path: &Path, rotation_quarters: u8) -> Result<RgbaImage> {
     let bytes = fs::read(path).with_context(|| format!("read {}", path.display()))?;
     let image = canonical_image(&bytes).with_context(|| format!("decode {}", path.display()))?;
-    let rgba = image.to_rgba8();
+    let rgba = image.into_rgba8();
     Ok(match rotation_quarters % 4 {
         1 => imageops::rotate90(&rgba),
         2 => imageops::rotate180(&rgba),
@@ -1316,17 +1351,6 @@ fn blade(image: RgbaImage) -> Blade {
         height: image.height() as usize,
         rgba: image.into_raw(),
     }
-}
-
-fn active_collection(state: &EngineState) -> Result<CollectionId> {
-    state.collection.context("no collection is active")
-}
-
-fn active_session(state: &EngineState) -> Result<&SessionId> {
-    state
-        .session
-        .as_ref()
-        .context("no judgment session is active")
 }
 
 fn card_for<'a>(state: &'a EngineState, asset: &AssetId) -> Result<&'a Card> {
@@ -1349,14 +1373,6 @@ fn publish_foreground(events: &Sender<Event>, wake: &NativeWake, event: Event) {
     }
 }
 
-fn retire_session(state: &EngineState) {
-    if let Some(session) = &state.session
-        && let Err(error) = state.engine.end_session(session)
-    {
-        eprintln!("could not retire Picmash judgment session: {error}");
-    }
-}
-
 fn persist_collection(path: &Path, root: &Path) -> Result<()> {
     let mut file = AtomicWriteFile::open(path)
         .with_context(|| format!("stage active collection at {}", path.display()))?;
@@ -1366,8 +1382,14 @@ fn persist_collection(path: &Path, root: &Path) -> Result<()> {
         .with_context(|| format!("commit active collection at {}", path.display()))
 }
 
-fn restore_collection(path: &Path) -> Option<PathBuf> {
-    fs::read(path).ok().map(path_from_bytes)
+fn restore_collection(path: &Path) -> Result<Option<PathBuf>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(path_from_bytes(bytes))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => {
+            Err(error).with_context(|| format!("read active collection at {}", path.display()))
+        }
+    }
 }
 
 #[cfg(unix)]
