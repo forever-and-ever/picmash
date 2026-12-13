@@ -1,3 +1,4 @@
+use crate::remote::LockSummary;
 use anyhow::{Context as _, Result, anyhow, bail};
 use atomic_write_file::AtomicWriteFile;
 use crossbeam_channel::{Receiver, Sender, TrySendError, after, bounded, never, select};
@@ -173,19 +174,29 @@ pub struct Summary {
     pub evaluation: Option<PreferenceEvaluation>,
 }
 
-#[derive(Debug)]
-pub enum Command {
-    Load(PathBuf),
-    Rescan,
+/// Identifies one rendering, not the assets or even the duel. Rotating
+/// a challenger and returning to its original orientation is a new presentation.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct PresentationId(u64);
+
+#[derive(Clone, Copy, Debug)]
+pub enum Action {
     Choose(Side),
     Favorite(Side),
-    FavoriteAsset(AssetId),
     Hide(Side),
     RejectRemote,
     RejectStream,
     LockStream,
-    UnlockStream,
     Rotate(Side, Turn),
+}
+
+#[derive(Debug)]
+pub enum Command {
+    Load(PathBuf),
+    Rescan,
+    On(PresentationId, Action),
+    FavoriteAsset(AssetId),
+    UnlockStream(LockSummary),
     ConfigureRemote(RemoteConfig),
     Thumbnail { asset_id: AssetId, bucket: u8 },
     Full { asset_id: AssetId, bound: [u32; 2] },
@@ -205,7 +216,8 @@ pub enum Event {
         summary: Summary,
         cards: Vec<Card>,
     },
-    Pair(Box<Pair>),
+    Pair(PresentationId, Box<Pair>),
+    LockSettled(RemoteSummary),
     Remote(RemoteSummary),
     RemoteFault(String),
     ArchiveFault(String),
@@ -246,6 +258,83 @@ pub struct Worker {
     pub events: Receiver<Event>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
+}
+
+#[test]
+fn queued_actions_never_inherit_a_successor() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path();
+    let paths = ApplicationPaths {
+        config: dir.join("config"),
+        data: dir.join("data"),
+        local_data: dir.join("db"),
+        cache: dir.join("cache"),
+        state: dir.join("state"),
+        runtime: None,
+    };
+    paths.prepare()?;
+    let set = dir.join("set");
+    fs::create_dir(&set)?;
+    // Only two assets: a successor can show the very same images. Even
+    // an identical arrangement of slots must not inherit a queued vote.
+    for (name, colour) in [("red", [255, 0, 0]), ("blue", [0, 0, 255])] {
+        image::RgbImage::from_pixel(64, 64, image::Rgb(colour))
+            .save(set.join(format!("{name}.png")))?;
+    }
+    let worker = Worker::spawn(
+        &egui::Context::default(),
+        paths,
+        Some(set),
+        RemoteConfig::default(),
+    )?;
+    let read = || {
+        worker
+            .events
+            .recv_timeout(std::time::Duration::from_secs(15))
+    };
+    let (mut id, mut pair) = loop {
+        match read()? {
+            Event::Pair(id, pair) => break (id, pair),
+            Event::Fault(reason) => bail!("{reason}"),
+            _ => {}
+        }
+    };
+    for expected in 1..=2 {
+        let PairCard::Local(left) = &pair.left else {
+            bail!("expected a local pair")
+        };
+        for action in [
+            Action::Choose(Side::Right),
+            Action::Choose(Side::Left),
+            Action::Hide(Side::Right),
+        ] {
+            worker.send(Command::On(id, action))?;
+        }
+        // A read on the command queue fences all preceding writes.
+        worker.send(Command::Full {
+            asset_id: left.presentation.asset_id.clone(),
+            bound: [64; 2],
+        })?;
+        let mut successor = None;
+        let mut counts = Vec::new();
+        loop {
+            match read()? {
+                Event::Pair(ticket, next) => assert!(successor.replace((ticket, next)).is_none()),
+                Event::CatalogRefreshed { cards, .. } => {
+                    counts = cards.iter().map(|c| c.duel_count).collect();
+                }
+                Event::Full { .. } => break,
+                Event::Fault(reason)
+                | Event::FullFault {
+                    message: reason, ..
+                } => bail!("{reason}"),
+                _ => {}
+            }
+        }
+        assert_eq!(counts, [expected, expected]);
+        (id, pair) = successor.context("no successor")?;
+    }
+    Ok(())
 }
 
 impl Worker {
@@ -355,6 +444,7 @@ struct EngineState {
     paths: ApplicationPaths,
     stop: Arc<AtomicBool>,
     active: Option<ActiveCollection>,
+    presentation: PresentationId,
     prompt: Option<LivePrompt>,
     cards: Vec<Card>,
     remote: Reactor,
@@ -443,6 +533,7 @@ fn run(
                 paths,
                 stop: Arc::clone(&stop),
                 active: None,
+                presentation: PresentationId(0),
                 prompt: None,
                 cards: Vec::new(),
                 remote,
@@ -506,15 +597,25 @@ fn conduct(state: &mut EngineState, events: &Sender<Event>, wake: &NativeWake, c
     let result = match command {
         Command::Load(root) => load_collection(state, events, wake, &root),
         Command::Rescan => rescan(state, events, wake),
-        Command::Choose(side) => choose(state, events, wake, side),
-        Command::Favorite(side) => favorite(state, events, wake, side),
+        Command::On(id, action) => {
+            if id != state.presentation {
+                if matches!(action, Action::LockStream) {
+                    publish(events, wake, Event::LockSettled(state.remote.summary()));
+                }
+                return;
+            }
+            match action {
+                Action::Choose(side) => choose(state, events, wake, side),
+                Action::Favorite(side) => favorite(state, events, wake, side),
+                Action::Hide(side) => hide(state, events, wake, side),
+                Action::RejectRemote => reject_remote(state, events, wake),
+                Action::RejectStream => reject_stream(state, events, wake),
+                Action::LockStream => lock_stream(state, events, wake),
+                Action::Rotate(side, turn) => rotate(state, events, wake, side, turn),
+            }
+        }
         Command::FavoriteAsset(asset_id) => favorite_asset(state, events, wake, &asset_id),
-        Command::Hide(side) => hide(state, events, wake, side),
-        Command::RejectRemote => reject_remote(state, events, wake),
-        Command::RejectStream => reject_stream(state, events, wake),
-        Command::LockStream => lock_stream(state, events, wake),
-        Command::UnlockStream => unlock_stream(state, events, wake),
-        Command::Rotate(side, turn) => rotate(state, events, wake, side, turn),
+        Command::UnlockStream(lock) => unlock_stream(state, events, wake, &lock),
         Command::ConfigureRemote(config) => configure_remote(state, events, wake, &config),
         Command::Thumbnail { asset_id, bucket } => {
             let result = thumbnail(state, events, wake, &asset_id, bucket);
@@ -798,16 +899,19 @@ fn rotate(
     if side == Side::Right
         && let Some(LivePrompt::Remote {
             candidate,
+            anchor,
             rotation_quarters,
             ..
         }) = state.prompt.as_mut()
     {
-        let candidate = candidate.clone();
-        *rotation_quarters = match turn {
+        let quarters = match turn {
             Turn::Clockwise => (*rotation_quarters + 1) % 4,
             Turn::Counterclockwise => (*rotation_quarters + 3) % 4,
         };
-        return publish_remote_pair(state, events, wake, &candidate);
+        let pair = remote_pair(&state.cards, &mut state.armory, candidate, anchor, quarters)?;
+        *rotation_quarters = quarters;
+        present(state, events, wake, pair);
+        return Ok(());
     }
     let occurrence = match state
         .prompt
@@ -940,8 +1044,9 @@ fn forge_pair(state: &mut EngineState, events: &Sender<Event>, wake: &NativeWake
         let slot = state.remote_anchor_cursor % state.cards.len();
         state.remote_anchor_cursor = state.remote_anchor_cursor.wrapping_add(1);
         let anchor = state.cards[slot].presentation.clone();
+        let pair = remote_pair(&state.cards, &mut state.armory, &candidate, &anchor, 0)?;
         state.prompt = Some(LivePrompt::Remote {
-            candidate: Box::new(candidate.clone()),
+            candidate: Box::new(candidate),
             anchor,
             rotation_quarters: 0,
             born: Instant::now(),
@@ -949,7 +1054,7 @@ fn forge_pair(state: &mut EngineState, events: &Sender<Event>, wake: &NativeWake
             duel_response_ms: None,
             favorite_command: CommandId::fresh(),
         });
-        publish_remote_pair(state, events, wake, &candidate)?;
+        present(state, events, wake, pair);
         publish(events, wake, Event::Remote(state.remote.summary()));
         return Ok(());
     }
@@ -964,25 +1069,35 @@ fn forge_pair(state: &mut EngineState, events: &Sender<Event>, wake: &NativeWake
         return Ok(());
     }
     let prompt = state.engine.propose_comparison(&state.active()?.session)?;
-    let left = card_for(state, &prompt.left.asset_id)?.clone();
-    let right = card_for(state, &prompt.right.asset_id)?.clone();
+    let left = card_for(&state.cards, &prompt.left.asset_id)?.clone();
+    let right = card_for(&state.cards, &prompt.right.asset_id)?.clone();
     let left_blade = state.armory.draw(&billet(&left))?;
     let right_blade = state.armory.draw(&billet(&right))?;
     state.prompt = Some(LivePrompt::Local {
         prompt,
         born: Instant::now(),
     });
-    publish(
+    present(
+        state,
         events,
         wake,
-        Event::Pair(Box::new(Pair {
+        Pair {
             left: PairCard::Local(left),
             right: PairCard::Local(right),
             left_blade,
             right_blade,
-        })),
+        },
     );
     Ok(())
+}
+
+fn present(state: &mut EngineState, events: &Sender<Event>, wake: &NativeWake, pair: Pair) {
+    state.presentation.0 = state.presentation.0.wrapping_add(1);
+    publish(
+        events,
+        wake,
+        Event::Pair(state.presentation, Box::new(pair)),
+    );
 }
 
 /// Orders from the armory the blades the next pair will show: the next offer
@@ -1016,7 +1131,7 @@ fn provision(state: &mut EngineState) {
         if let Ok(Some(pair)) = state.engine.forecast_comparison(&active.session, pending) {
             billets.extend(
                 pair.iter()
-                    .filter_map(|asset| card_for(state, asset).ok())
+                    .filter_map(|asset| card_for(&state.cards, asset).ok())
                     .map(billet),
             );
         }
@@ -1031,55 +1146,39 @@ fn billet(card: &Card) -> Billet {
     }
 }
 
-fn publish_remote_pair(
-    state: &mut EngineState,
-    events: &Sender<Event>,
-    wake: &NativeWake,
+fn remote_pair(
+    cards: &[Card],
+    armory: &mut Armory,
     candidate: &Prepared,
-) -> Result<()> {
-    let LivePrompt::Remote {
-        anchor,
-        rotation_quarters,
-        ..
-    } = state
-        .prompt
-        .as_ref()
-        .context("remote pair lost its live prompt")?
-    else {
-        bail!("remote pair was replaced by a local prompt");
-    };
-    let rotation_quarters = *rotation_quarters;
-    let left = card_for(state, &anchor.asset_id)?.clone();
-    let left_blade = state.armory.draw(&billet(&left))?;
-    let right_blade = state.armory.draw(&Billet {
+    anchor: &PresentedAsset,
+    rotation_quarters: u8,
+) -> Result<Pair> {
+    let left = card_for(cards, &anchor.asset_id)?.clone();
+    let left_blade = armory.draw(&billet(&left))?;
+    let right_blade = armory.draw(&Billet {
         path: candidate.cache_path.clone(),
         rotation_quarters,
     })?;
-    let (width, height) = if rotation_quarters % 2 == 0 {
+    let (width, height) = if rotation_quarters.is_multiple_of(2) {
         (candidate.discovery.width, candidate.discovery.height)
     } else {
         (candidate.discovery.height, candidate.discovery.width)
     };
-    publish(
-        events,
-        wake,
-        Event::Pair(Box::new(Pair {
-            left: PairCard::Local(left),
-            right: PairCard::Remote(RemoteCard {
-                path: candidate.cache_path.clone(),
-                width,
-                height,
-                #[cfg(feature = "egui-test")]
-                rotation_quarters,
-                title: candidate.discovery.title.clone(),
-                source: source_label(&candidate.discovery.upstream),
-                stream: candidate.discovery.stream_title.clone(),
-            }),
-            left_blade,
-            right_blade,
-        })),
-    );
-    Ok(())
+    Ok(Pair {
+        left: PairCard::Local(left),
+        right: PairCard::Remote(RemoteCard {
+            path: candidate.cache_path.clone(),
+            width,
+            height,
+            #[cfg(feature = "egui-test")]
+            rotation_quarters,
+            title: candidate.discovery.title.clone(),
+            source: source_label(&candidate.discovery.upstream),
+            stream: candidate.discovery.stream_title.clone(),
+        }),
+        left_blade,
+        right_blade,
+    })
 }
 
 fn queue_promotion(
@@ -1196,13 +1295,24 @@ fn reject_stream(state: &mut EngineState, events: &Sender<Event>, wake: &NativeW
 fn lock_stream(state: &mut EngineState, events: &Sender<Event>, wake: &NativeWake) -> Result<()> {
     ensure_remote_prompt(state)?;
     state.remote.lock()?;
-    publish(events, wake, Event::Remote(state.remote.summary()));
+    publish(events, wake, Event::LockSettled(state.remote.summary()));
     Ok(())
 }
 
-fn unlock_stream(state: &mut EngineState, events: &Sender<Event>, wake: &NativeWake) -> Result<()> {
+fn unlock_stream(
+    state: &mut EngineState,
+    events: &Sender<Event>,
+    wake: &NativeWake,
+    expected: &LockSummary,
+) -> Result<()> {
+    // Release is available even when the chamber has no pair.
+    let summary = state.remote.summary();
+    if summary.lock.as_ref() != Some(expected) {
+        publish(events, wake, Event::LockSettled(summary));
+        return Ok(());
+    }
     state.remote.unlock()?;
-    publish(events, wake, Event::Remote(state.remote.summary()));
+    publish(events, wake, Event::LockSettled(state.remote.summary()));
     if state.prompt.is_none() && state.active.is_some() {
         forge_pair(state, events, wake)?;
     }
@@ -1353,9 +1463,8 @@ fn blade(image: RgbaImage) -> Blade {
     }
 }
 
-fn card_for<'a>(state: &'a EngineState, asset: &AssetId) -> Result<&'a Card> {
-    state
-        .cards
+fn card_for<'a>(cards: &'a [Card], asset: &AssetId) -> Result<&'a Card> {
+    cards
         .iter()
         .find(|card| &card.presentation.asset_id == asset)
         .context("prompt asset left the active catalog")

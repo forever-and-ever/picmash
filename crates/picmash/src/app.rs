@@ -1,3 +1,5 @@
+use crate::worker::Action;
+use crate::worker::PresentationId;
 use anyhow::Result;
 use brass_poolrooms::{
     chrome::{
@@ -101,6 +103,8 @@ struct Evidence {
 }
 
 struct PairView {
+    presentation: PresentationId,
+    shown: Option<u64>,
     left: PairCard,
     right: PairCard,
     left_texture: TextureHandle,
@@ -114,16 +118,73 @@ struct Choice {
     status: &'static str,
 }
 
-#[derive(Clone, Copy)]
-enum Action {
-    Choose(Side),
-    Favorite(Side),
-    Hide(Side),
-    RejectRemote,
-    RejectStream,
-    /// Hold the chamber to the displayed stream, or release it.
-    LockStream(bool),
-    Rotate(Side, Turn),
+/// The first admitted judgment wins, not the first control painted.
+#[derive(Clone, Copy, Default)]
+struct Ballot {
+    first: Option<(usize, Side, Option<egui::Rect>)>,
+}
+
+impl Ballot {
+    fn shortcut(ctx: &egui::Context) -> Self {
+        let first = ctx.input(|input| {
+            input.raw.events.iter().enumerate().find_map(|(at, event)| {
+                let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                    ..
+                } = event
+                else {
+                    return None;
+                };
+                if !modifiers.matches_exact(egui::Modifiers::NONE) {
+                    return None;
+                }
+                [Side::Left, Side::Right].into_iter().find_map(|side| {
+                    let glyph = choice_key(side)?;
+                    let candidate = egui::Key::from_name(glyph.encode_utf8(&mut [0; 4]))?;
+                    (candidate == *key).then_some((at, side, None))
+                })
+            })
+        });
+        Self { first }
+    }
+
+    fn yields_to_other_key(self, edict: Edict) -> bool {
+        matches!(edict, Edict::ChooseLeft | Edict::ChooseRight)
+            && self
+                .first
+                .is_some_and(|(_, side, _)| edict != choice_edict(side))
+    }
+
+    fn click(&mut self, response: &egui::Response, side: Side, frame: Option<egui::Rect>) {
+        let pointer = response.clicked_by(egui::PointerButton::Primary);
+        let focused = response.has_focus();
+        let activated = |event: &egui::Event| match event {
+            egui::Event::PointerButton {
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                pos,
+                ..
+            } => pointer && response.rect.contains(*pos),
+            egui::Event::Key {
+                key: egui::Key::Enter | egui::Key::Space,
+                pressed: true,
+                repeat: false,
+                modifiers,
+                ..
+            } => focused && modifiers.matches_exact(egui::Modifiers::NONE),
+            _ => false,
+        };
+        let order = response
+            .ctx
+            .input(|input| input.raw.events.iter().position(activated))
+            .unwrap_or(usize::MAX);
+        if self.first.is_none_or(|(at, ..)| order < at) {
+            self.first = Some((order, side, frame));
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -264,19 +325,26 @@ impl Picmash {
         let guide_invoked =
             !settings_invoked && !self.settings.is_open() && self.guide.take_shortcuts(&ctx);
         self.zoom_tiles(&ctx);
+        let mut ballot = Ballot::default();
         if !settings_invoked
             && !guide_invoked
             && !self.settings.is_open()
             && !self.guide.is_open()
             && self.chooser.is_none()
             && self.viewer.is_none()
-            && let Some(dispatch) = commands::canon().route(&ctx, &[self.mode.context()], |edict| {
-                self.edict_status(edict)
-            })
         {
-            self.apply_edict(&ctx, dispatch);
+            let shortcut = Ballot::shortcut(&ctx);
+            if let Some(dispatch) = commands::canon().route(&ctx, &[self.mode.context()], |edict| {
+                if shortcut.yields_to_other_key(edict) {
+                    CommandStatus::Hidden
+                } else {
+                    self.edict_status(edict)
+                }
+            }) {
+                ballot = self.apply_edict(&ctx, dispatch, shortcut);
+            }
         }
-        self.paint(ui);
+        self.paint(ui, ballot);
         self.show_viewer(&ctx);
         self.command_guide(&ctx);
         self.show_settings(&ctx);
@@ -304,7 +372,7 @@ impl Picmash {
         self.water.frame(ctx, pixels_per_point, tooltip_rects, None)
     }
 
-    fn paint(&mut self, ui: &mut egui::Ui) {
+    fn paint(&mut self, ui: &mut egui::Ui, ballot: Ballot) {
         self.wait_shown = self.shows_wait(ui.ctx());
         let mut panels = std::mem::take(&mut self.panels);
         let inspector = Inspector::new("picmash-controls")
@@ -318,7 +386,7 @@ impl Picmash {
                     .fill(chrome::PAGE)
                     .inner_margin(egui::Margin::same(14)),
             )
-            .show(ui, |ui| self.chamber(ui));
+            .show(ui, |ui| self.chamber(ui, ballot));
     }
 
     fn inspector(&mut self, ui: &mut egui::Ui, navigator: &mut PanelNavigator) {
@@ -423,29 +491,33 @@ impl Picmash {
                 ui.add_space(5.0);
                 let held = self.stream_locked();
                 let mut latched = held;
+                let target = self.pair.as_ref().map(|pair| pair.presentation);
                 let latch = ui
-                    .horizontal(|ui| {
-                        let latch = Monoglyph::symbol(Symbol::Lock)
-                            .size(MechanismSize::Medium)
-                            .show_latched(ui, &mut latched)
-                            .on_hover_text(if held {
-                                "Release this stream"
-                            } else {
-                                "Hold the comparison to this stream"
-                            });
-                        let _label =
-                            ui.label(chrome::section_title("LOCK STREAM").color(if held {
-                                chrome::HOT
-                            } else {
-                                chrome::TEXT
-                            }));
-                        latch
+                    .push_id(("stream-lock", target, held), |ui| {
+                        ui.horizontal(|ui| {
+                            let latch = Monoglyph::symbol(Symbol::Lock)
+                                .size(MechanismSize::Medium)
+                                .show_latched(ui, &mut latched)
+                                .on_hover_text(if held {
+                                    "Release this stream"
+                                } else {
+                                    "Hold the comparison to this stream"
+                                });
+                            let _label =
+                                ui.label(chrome::section_title("LOCK STREAM").color(if held {
+                                    chrome::HOT
+                                } else {
+                                    chrome::TEXT
+                                }));
+                            latch
+                        })
+                        .inner
                     })
                     .inner;
                 self.water.monoglyph(&latch);
                 witness::response(ui, Target::StreamLock, &latch);
                 if latch.clicked() && !self.busy {
-                    self.apply_action(Action::LockStream(latched));
+                    self.apply_action(ui.ctx(), Action::LockStream);
                 }
                 if self.awaiting {
                     let _awaiting = ui.label(chrome::muted("AWAITING ITS NEXT IMAGE"));
@@ -505,7 +577,7 @@ impl Picmash {
         self.water.fold(status.wake);
     }
 
-    fn chamber(&mut self, ui: &mut egui::Ui) {
+    fn chamber(&mut self, ui: &mut egui::Ui, ballot: Ballot) {
         let arena = ui.available_rect_before_wrap();
         self.water.begin(Domain::shelf(arena));
         let awaiting = self.awaiting && self.mode == Mode::Compare;
@@ -525,7 +597,7 @@ impl Picmash {
             (false, true, Mode::Compare) if awaiting => {
                 let _rect = self.living_wait.bouncer_with(ui, arena, "AWAITING");
             }
-            (false, true, Mode::Compare) => self.comparison(ui),
+            (false, true, Mode::Compare) => self.comparison(ui, ballot),
             (false, true, Mode::Browse) => self.browser(ui),
         }
     }
@@ -557,13 +629,17 @@ impl Picmash {
         });
     }
 
-    fn comparison(&mut self, ui: &mut egui::Ui) {
-        let Some(pair) = self.pair.as_ref() else {
+    fn comparison(&mut self, ui: &mut egui::Ui, mut ballot: Ballot) {
+        let locked = self.stream_locked();
+        let Some(pair) = self.pair.as_mut() else {
             let _empty = ui.centered_and_justified(|ui| {
                 ui.label(chrome::title("TWO VISIBLE IMAGES ARE REQUIRED"));
             });
             return;
         };
+        let frame = ui.ctx().cumulative_frame_nr();
+        let presented = *pair.shown.get_or_insert(frame) < frame;
+        let presentation = pair.presentation;
         let cards = [
             (Side::Left, &pair.left, &pair.left_texture),
             (Side::Right, &pair.right, &pair.right_texture),
@@ -574,7 +650,6 @@ impl Picmash {
         let widths = ui.data(|data| rails.map(|id| data.get_temp::<f32>(id).unwrap_or_default()));
         let gap = ui.spacing().item_spacing.x;
         let minimum = widths[0] + widths[1] + gap;
-        let locked = self.stream_locked();
         let mut actions = Vec::new();
         let mut draw = |ui: &mut egui::Ui| {
             let mut arena = ui.available_rect_before_wrap();
@@ -586,18 +661,20 @@ impl Picmash {
                 gap,
             );
             let _advanced = ui.advance_cursor_after_rect(arena);
+            let ui =
+                &mut ui.new_child(egui::UiBuilder::new().id_salt(presentation).max_rect(arena));
             for (index, (side, card, texture)) in cards.into_iter().enumerate() {
                 let layout = layouts[index];
-                actions.extend(comparison_image(
+                comparison_image(ui, &mut ballot, side, card, texture, layout);
+                let (controls, width) = comparison_panel(
                     ui,
                     &mut self.water,
+                    &mut ballot,
                     side,
                     card,
-                    texture,
-                    layout,
-                ));
-                let (controls, width) =
-                    comparison_panel(ui, &mut self.water, side, card, locked, layout.panel);
+                    locked,
+                    layout.panel,
+                );
                 actions.extend(controls);
                 if width != widths[index] {
                     ui.data_mut(|data| data.insert_temp(rails[index], width));
@@ -612,10 +689,17 @@ impl Picmash {
         } else {
             draw(ui);
         }
-        // A judged pair holding the chamber through its grace is inert.
-        if !self.busy {
+        if !presented || self.blocked() {
+            return;
+        }
+        if let Some((_, side, frame)) = ballot.first {
+            if let Some(frame) = frame {
+                self.water.select(frame);
+            }
+            self.apply_action(ui.ctx(), Action::Choose(side));
+        } else {
             for action in actions {
-                self.apply_action(action);
+                self.apply_action(ui.ctx(), action);
             }
         }
     }
@@ -749,43 +833,74 @@ impl Picmash {
         }
     }
 
-    fn apply_edict(&mut self, ctx: &egui::Context, dispatch: CommandDispatch<'_, Edict>) {
+    fn apply_edict(
+        &mut self,
+        ctx: &egui::Context,
+        dispatch: CommandDispatch<'_, Edict>,
+        shortcut: Ballot,
+    ) -> Ballot {
         let edict = match dispatch {
             CommandDispatch::Invoke(edict) => edict,
             CommandDispatch::Refused { reason, .. } => {
                 self.status = format!("UNAVAILABLE · {reason}");
-                return;
+                return Ballot::default();
             }
         };
         match edict {
-            Edict::ChooseLeft => self.apply_action(Action::Choose(Side::Left)),
-            Edict::ChooseRight => self.apply_action(Action::Choose(Side::Right)),
-            Edict::RejectRemote => self.apply_action(Action::RejectRemote),
-            Edict::RejectStream => self.apply_action(Action::RejectStream),
-            Edict::LockStream => self.apply_action(Action::LockStream(!self.stream_locked())),
+            Edict::ChooseLeft | Edict::ChooseRight => return shortcut,
+            Edict::RejectRemote => self.apply_action(ctx, Action::RejectRemote),
+            Edict::RejectStream => self.apply_action(ctx, Action::RejectStream),
+            Edict::LockStream => self.apply_action(ctx, Action::LockStream),
             Edict::CopyViewer => unreachable!("viewer commands are routed by the viewer"),
             Edict::OpenCollection => self.open_collection(ctx),
             Edict::Rescan => self.send(Command::Rescan, true, "SCANNING COLLECTION"),
             Edict::Compare => self.set_mode(Mode::Compare),
             Edict::Browse => self.set_mode(Mode::Browse),
         }
+        Ballot::default()
     }
 
-    fn apply_action(&mut self, action: Action) {
-        // An open modal owns the pointer, yet egui lets a click through to the
-        // chamber during the modal's invisible first pass: no judgment may
-        // come of a click aimed at the modal.
-        if self.settings.is_open() || self.guide.is_open() {
+    fn blocked(&self) -> bool {
+        // Even a modal's invisible sizing pass owns the pointer.
+        self.busy
+            || self.settings.is_open()
+            || self.guide.is_open()
+            || self.chooser.is_some()
+            || self.viewer.is_some()
+    }
+
+    fn apply_action(&mut self, ctx: &egui::Context, action: Action) {
+        if self.blocked() {
             return;
         }
+        if matches!(action, Action::LockStream) {
+            if self.lock_pending.is_some() {
+                return;
+            }
+            if let Some(lock) = &self.remote_summary.lock {
+                if self.dispatch(Command::UnlockStream(lock.clone()), false) {
+                    self.lock_pending = Some(false);
+                    "STREAM RELEASED".clone_into(&mut self.status);
+                }
+                return;
+            }
+        }
+        let Some(pair) = &self.pair else { return };
+        if pair
+            .shown
+            .is_none_or(|frame| frame >= ctx.cumulative_frame_nr())
+        {
+            return;
+        }
+        let command = Command::On(pair.presentation, action);
         match action {
-            Action::Choose(side) => {
+            Action::Choose(_) => {
                 let status = if self.remote_shown() {
                     "COMMITTING TO ARCHIVE"
                 } else {
                     "FORGING NEXT PAIR"
                 };
-                if self.dispatch(Command::Choose(side), true) {
+                if self.dispatch(command, true) {
                     self.choice = Some(Choice {
                         sent: Instant::now(),
                         status,
@@ -793,12 +908,12 @@ impl Picmash {
                 }
             }
             Action::Favorite(side) => {
-                let remote = self.pair.as_ref().is_some_and(|pair| match side {
+                let remote = match side {
                     Side::Left => pair.left.remote().is_some(),
                     Side::Right => pair.right.remote().is_some(),
-                });
+                };
                 self.send(
-                    Command::Favorite(side),
+                    command,
                     remote,
                     if remote {
                         "COMMITTING FAVORITE"
@@ -807,36 +922,16 @@ impl Picmash {
                     },
                 );
             }
-            Action::Hide(side) => self.send(Command::Hide(side), true, "WITHDRAWING IMAGE"),
-            Action::RejectRemote => {
-                self.send(Command::RejectRemote, true, "REJECTING REMOTE IMAGE");
-            }
-            Action::RejectStream => {
-                self.send(Command::RejectStream, true, "REJECTING REMOTE STREAM");
-            }
-            Action::LockStream(lock) => {
-                if self.lock_pending.is_none()
-                    && self.dispatch(
-                        if lock {
-                            Command::LockStream
-                        } else {
-                            Command::UnlockStream
-                        },
-                        false,
-                    )
-                {
-                    self.lock_pending = Some(lock);
-                    if lock {
-                        "STREAM LOCKED"
-                    } else {
-                        "STREAM RELEASED"
-                    }
-                    .clone_into(&mut self.status);
+            Action::Hide(_) => self.send(command, true, "WITHDRAWING IMAGE"),
+            Action::RejectRemote => self.send(command, true, "REJECTING REMOTE IMAGE"),
+            Action::RejectStream => self.send(command, true, "REJECTING REMOTE STREAM"),
+            Action::LockStream => {
+                if self.dispatch(command, false) {
+                    self.lock_pending = Some(true);
+                    "STREAM LOCKED".clone_into(&mut self.status);
                 }
             }
-            Action::Rotate(side, turn) => {
-                self.send(Command::Rotate(side, turn), true, "TURNING IMAGE");
-            }
+            Action::Rotate(..) => self.send(command, true, "TURNING IMAGE"),
         }
     }
 
@@ -1019,11 +1114,13 @@ impl Picmash {
                 self.thumbnails_faulted.clear();
                 self.rebuild_browse_indices();
             }
-            Event::Pair(pair) => {
+            Event::Pair(presentation, pair) => {
                 let remote = pair.right.remote().is_some();
                 let left_texture = upload(ctx, "picmash-left", &pair.left_blade);
                 let right_texture = upload(ctx, "picmash-right", &pair.right_blade);
                 self.pair = Some(PairView {
+                    presentation,
+                    shown: None,
                     left: pair.left,
                     right: pair.right,
                     left_texture,
@@ -1042,14 +1139,12 @@ impl Picmash {
                 }
                 .clone_into(&mut self.status);
             }
-            Event::Remote(summary) => {
-                if self.lock_pending == Some(summary.lock.is_some()) {
-                    self.lock_pending = None;
-                }
+            Event::Remote(summary) => self.remote_summary = summary,
+            Event::LockSettled(summary) => {
+                self.lock_pending = None;
                 self.remote_summary = summary;
             }
             Event::RemoteFault(message) => {
-                self.lock_pending = None;
                 self.status = format!("REMOTE SUSPENDED · {message}");
             }
             Event::ArchiveFault(message) => {
@@ -1557,12 +1652,12 @@ fn comparison_layouts(
 
 fn comparison_image(
     ui: &egui::Ui,
-    water: &mut Surface,
+    ballot: &mut Ballot,
     side: Side,
     card: &PairCard,
     texture: &TextureHandle,
     layout: ComparisonLayout,
-) -> Option<Action> {
+) {
     paint_bronze_frame(ui, layout.frame, chrome::PAGE);
     let response = ui.interact(
         layout.frame,
@@ -1580,17 +1675,15 @@ fn comparison_image(
         |remote| format!("{}\n{}\n{}", remote.title, remote.source, remote.stream),
     ));
     witness::response(ui, Target::Choice(side), &response);
-    if response.clicked() {
-        water.select(layout.frame);
-        Some(Action::Choose(side))
-    } else {
-        None
+    if chrome::exact_activation(ui, &response) {
+        ballot.click(&response, side, Some(layout.frame));
     }
 }
 
 fn comparison_panel(
     ui: &mut egui::Ui,
     water: &mut Surface,
+    ballot: &mut Ballot,
     side: Side,
     card: &PairCard,
     locked: bool,
@@ -1609,7 +1702,7 @@ fn comparison_panel(
         .show(&mut panel, |ui| {
             ui.set_min_width(ui.available_width());
             let gap = ui.spacing().item_spacing.x;
-            let (key, (mut actions, controls)) = egui::containers::Sides::new()
+            let (key, (actions, controls)) = egui::containers::Sides::new()
                 .height(DUEL_CONTROL_HEIGHT)
                 .spacing(gap)
                 .shrink_left()
@@ -1627,7 +1720,7 @@ fn comparison_panel(
                 minimum += key.rect.width() + gap;
                 water.monoglyph(&key);
                 if key.clicked() {
-                    actions.push(Action::Choose(side));
+                    ballot.click(&key, side, None);
                 }
             }
             (actions, minimum.ceil())
@@ -1764,7 +1857,7 @@ fn comparison_actions(
     water.monoglyph(&latch);
     witness::response(ui, Target::Lock(side), &latch);
     if latch.clicked() {
-        actions.push(Action::LockStream(latched));
+        actions.push(Action::LockStream);
     }
     let (stream, stream_activated) = command_plate(ui, Edict::RejectStream);
     let stream = stream.on_hover_text("Reject every image of this stream");

@@ -164,6 +164,7 @@ pub struct Harvest {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LockSummary {
     pub source: Source,
+    pub stream_id: StreamId,
     pub title: String,
 }
 

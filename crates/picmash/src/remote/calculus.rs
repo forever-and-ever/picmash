@@ -308,6 +308,7 @@ impl Lock {
     fn summary(&self) -> LockSummary {
         LockSummary {
             source: self.upstream.clone(),
+            stream_id: self.stream_id.clone(),
             title: self.title.clone(),
         }
     }
